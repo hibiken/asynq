@@ -3699,15 +3699,20 @@ func TestInspectorReturnsErrQueueNotFound(t *testing.T) {
 	}{
 		{"GetQueueInfo", func() error { _, err := inspector.GetQueueInfo(qname); return err }},
 		{"History", func() error { _, err := inspector.History(qname, 7); return err }},
+		{"DeleteAllPendingTasks", func() error { _, err := inspector.DeleteAllPendingTasks(qname); return err }},
 		{"DeleteAllScheduledTasks", func() error { _, err := inspector.DeleteAllScheduledTasks(qname); return err }},
 		{"DeleteAllRetryTasks", func() error { _, err := inspector.DeleteAllRetryTasks(qname); return err }},
 		{"DeleteAllArchivedTasks", func() error { _, err := inspector.DeleteAllArchivedTasks(qname); return err }},
 		{"DeleteAllCompletedTasks", func() error { _, err := inspector.DeleteAllCompletedTasks(qname); return err }},
+		{"DeleteAllAggregatingTasks", func() error { _, err := inspector.DeleteAllAggregatingTasks(qname, "mygroup"); return err }},
 		{"RunAllScheduledTasks", func() error { _, err := inspector.RunAllScheduledTasks(qname); return err }},
 		{"RunAllRetryTasks", func() error { _, err := inspector.RunAllRetryTasks(qname); return err }},
 		{"RunAllArchivedTasks", func() error { _, err := inspector.RunAllArchivedTasks(qname); return err }},
+		{"RunAllAggregatingTasks", func() error { _, err := inspector.RunAllAggregatingTasks(qname, "mygroup"); return err }},
+		{"ArchiveAllPendingTasks", func() error { _, err := inspector.ArchiveAllPendingTasks(qname); return err }},
 		{"ArchiveAllScheduledTasks", func() error { _, err := inspector.ArchiveAllScheduledTasks(qname); return err }},
 		{"ArchiveAllRetryTasks", func() error { _, err := inspector.ArchiveAllRetryTasks(qname); return err }},
+		{"ArchiveAllAggregatingTasks", func() error { _, err := inspector.ArchiveAllAggregatingTasks(qname, "mygroup"); return err }},
 	}
 
 	for _, tc := range tests {
