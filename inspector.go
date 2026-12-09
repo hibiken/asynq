@@ -544,7 +544,7 @@ func (i *Inspector) DeleteAllPendingTasks(queue string) (int, error) {
 		return 0, err
 	}
 	n, err := i.rdb.DeleteAllPendingTasks(queue)
-	return int(n), err
+	return int(n), convertQueueNotFoundError(err)
 }
 
 // DeleteAllScheduledTasks deletes all scheduled tasks from the specified queue,
@@ -594,7 +594,7 @@ func (i *Inspector) DeleteAllAggregatingTasks(queue, group string) (int, error) 
 		return 0, err
 	}
 	n, err := i.rdb.DeleteAllAggregatingTasks(queue, group)
-	return int(n), err
+	return int(n), convertQueueNotFoundError(err)
 }
 
 // UpdateTaskPayload updates a task with the given id from the given queue with given payload.
@@ -682,7 +682,7 @@ func (i *Inspector) RunAllAggregatingTasks(queue, group string) (int, error) {
 		return 0, err
 	}
 	n, err := i.rdb.RunAllAggregatingTasks(queue, group)
-	return int(n), err
+	return int(n), convertQueueNotFoundError(err)
 }
 
 // RunTask updates the task to pending state given a queue name and task id.
@@ -715,7 +715,7 @@ func (i *Inspector) ArchiveAllPendingTasks(queue string) (int, error) {
 		return 0, err
 	}
 	n, err := i.rdb.ArchiveAllPendingTasks(queue)
-	return int(n), err
+	return int(n), convertQueueNotFoundError(err)
 }
 
 // ArchiveAllScheduledTasks archives all scheduled tasks from the given queue,
@@ -745,7 +745,7 @@ func (i *Inspector) ArchiveAllAggregatingTasks(queue, group string) (int, error)
 		return 0, err
 	}
 	n, err := i.rdb.ArchiveAllAggregatingTasks(queue, group)
-	return int(n), err
+	return int(n), convertQueueNotFoundError(err)
 }
 
 // ArchiveTask archives a task with the given id in the given queue.
