@@ -1062,8 +1062,9 @@ func (r *RDB) ForwardIfReady(qnames ...string) error {
 	return nil
 }
 
-// KEYS[1] -> source queue (e.g. asynq:{<qname>:scheduled or asynq:{<qname>}:retry})
+// KEYS[1] -> source queue (e.g. asynq:{<qname>}:scheduled or asynq:{<qname>}:retry)
 // KEYS[2] -> asynq:{<qname>}:pending
+// KEYS[3] -> asynq:{<qname>}:groups
 // ARGV[1] -> current unix time in seconds
 // ARGV[2] -> task key prefix
 // ARGV[3] -> current unix time in nsec
@@ -1075,7 +1076,8 @@ for _, id in ipairs(ids) do
 	local taskKey = ARGV[2] .. id
 	local group = redis.call("HGET", taskKey, "group")
 	if group and group ~= '' then
-	    redis.call("ZADD", ARGV[4] .. group, ARGV[1], id)
+		redis.call("ZADD", ARGV[4] .. group, ARGV[1], id)
+		redis.call("SADD", KEYS[3], group)
 		redis.call("ZREM", KEYS[1], id)
 		redis.call("HSET", taskKey,
 				   "state", "aggregating")
@@ -1092,9 +1094,9 @@ return table.getn(ids)`)
 // forward moves tasks with a score less than the current unix time from the delayed (i.e. scheduled | retry) zset
 // to the pending list or group set.
 // It returns the number of tasks moved.
-func (r *RDB) forward(delayedKey, pendingKey, taskKeyPrefix, groupKeyPrefix string) (int, error) {
+func (r *RDB) forward(delayedKey, pendingKey, allGroupsKey, taskKeyPrefix, groupKeyPrefix string) (int, error) {
 	now := r.clock.Now()
-	keys := []string{delayedKey, pendingKey}
+	keys := []string{delayedKey, pendingKey, allGroupsKey}
 	argv := []interface{}{
 		now.Unix(),
 		taskKeyPrefix,
@@ -1117,12 +1119,13 @@ func (r *RDB) forward(delayedKey, pendingKey, taskKeyPrefix, groupKeyPrefix stri
 func (r *RDB) forwardAll(qname string) (err error) {
 	delayedKeys := []string{base.ScheduledKey(qname), base.RetryKey(qname)}
 	pendingKey := base.PendingKey(qname)
+	allGroupsKey := base.AllGroups(qname)
 	taskKeyPrefix := base.TaskKeyPrefix(qname)
 	groupKeyPrefix := base.GroupKeyPrefix(qname)
 	for _, delayedKey := range delayedKeys {
 		n := 1
 		for n != 0 {
-			n, err = r.forward(delayedKey, pendingKey, taskKeyPrefix, groupKeyPrefix)
+			n, err = r.forward(delayedKey, pendingKey, allGroupsKey, taskKeyPrefix, groupKeyPrefix)
 			if err != nil {
 				return err
 			}
