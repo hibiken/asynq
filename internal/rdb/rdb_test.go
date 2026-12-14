@@ -2558,6 +2558,7 @@ func TestForwardIfReadyWithGroup(t *testing.T) {
 		wantScheduled map[string][]*base.TaskMessage
 		wantRetry     map[string][]*base.TaskMessage
 		wantGroup     map[string]map[string][]base.Z
+		wantAllGroups map[string][]string
 	}{
 		{
 			scheduled: map[string][]base.Z{
@@ -2584,6 +2585,9 @@ func TestForwardIfReadyWithGroup(t *testing.T) {
 					"notifications": {{Message: t1, Score: now.Unix()}},
 					"csv":           {{Message: t2, Score: now.Unix()}},
 				},
+			},
+			wantAllGroups: map[string][]string{
+				base.AllGroups("default"): {"notifications", "csv"},
 			},
 		},
 		{
@@ -2623,6 +2627,11 @@ func TestForwardIfReadyWithGroup(t *testing.T) {
 				"low": {
 					"minor_task_group": {{Message: t5, Score: now.Unix()}},
 				},
+			},
+			wantAllGroups: map[string][]string{
+				base.AllGroups("default"):  {"notifications"},
+				base.AllGroups("critical"): {"critical_task_group"},
+				base.AllGroups("low"):      {"minor_task_group"},
 			},
 		},
 	}
@@ -2671,6 +2680,59 @@ func TestForwardIfReadyWithGroup(t *testing.T) {
 				}
 			}
 		}
+		h.AssertRedisSets(t, r.client, tc.wantAllGroups)
+	}
+}
+
+func TestForwardIfReadyRestoresGroupVisibilityAfterRetry(t *testing.T) {
+	r := setup(t)
+	defer r.Close()
+
+	now := time.Now().Truncate(time.Second)
+	clock := timeutil.NewSimulatedClock(now)
+	r.SetClock(clock)
+
+	const qname = "default"
+	const gname = "notifications"
+	ctx := context.Background()
+	msg := h.NewTaskMessageBuilder().SetQueue(qname).SetGroup(gname).Build()
+	if err := r.AddToGroup(ctx, msg, gname); err != nil {
+		t.Fatalf("AddToGroup failed: %v", err)
+	}
+
+	// Running the only task in the group removes gname from AllGroups while keeping the
+	// task's "group" field intact.
+	if err := r.RunTask(qname, msg.ID); err != nil {
+		t.Fatalf("RunTask failed: %v", err)
+	}
+	groups, err := r.ListGroups(qname)
+	if err != nil {
+		t.Fatalf("ListGroups after RunTask failed: %v", err)
+	}
+	if len(groups) != 0 {
+		t.Fatalf("ListGroups after RunTask = %v, want empty", groups)
+	}
+
+	dequeued, _, err := r.Dequeue(qname)
+	if err != nil {
+		t.Fatalf("Dequeue failed: %v", err)
+	}
+	retryAt := now.Add(time.Minute)
+	if err := r.Retry(ctx, dequeued, retryAt, "boom", true); err != nil {
+		t.Fatalf("Retry failed: %v", err)
+	}
+
+	clock.AdvanceTime(time.Minute)
+	if err := r.ForwardIfReady(qname); err != nil {
+		t.Fatalf("ForwardIfReady failed: %v", err)
+	}
+
+	groups, err = r.ListGroups(qname)
+	if err != nil {
+		t.Fatalf("ListGroups after ForwardIfReady failed: %v", err)
+	}
+	if diff := cmp.Diff([]string{gname}, groups); diff != "" {
+		t.Fatalf("ListGroups after ForwardIfReady mismatch (-want +got):\n%s", diff)
 	}
 }
 
