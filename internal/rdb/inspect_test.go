@@ -4415,6 +4415,26 @@ func TestDeleteTaskError(t *testing.T) {
 	}
 }
 
+func TestDeleteArchivedTaskMissingFromZSet(t *testing.T) {
+	r := setup(t)
+	defer r.Close()
+
+	msg := h.NewTaskMessage("task", nil)
+	msg.UniqueKey = base.UniqueKey(msg.Queue, msg.Type, msg.Payload)
+	h.SeedTasks(t, r.client, []*h.TaskSeedData{{Msg: msg, State: base.TaskStateArchived}})
+	h.SeedRedisSet(t, r.client, base.AllQueues, []string{msg.Queue})
+
+	if err := r.DeleteTask(msg.Queue, msg.ID); err != nil {
+		t.Fatalf("DeleteTask returned error: %v", err)
+	}
+	if got := r.client.Exists(context.Background(), base.TaskKey(msg.Queue, msg.ID)).Val(); got != 0 {
+		t.Errorf("task key still exists after deletion: got %d", got)
+	}
+	if got := r.client.Exists(context.Background(), msg.UniqueKey).Val(); got != 0 {
+		t.Errorf("unique lock still exists after deletion: got %d", got)
+	}
+}
+
 func TestDeleteAllArchivedTasks(t *testing.T) {
 	r := setup(t)
 	defer r.Close()
