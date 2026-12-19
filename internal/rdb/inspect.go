@@ -1546,6 +1546,9 @@ elseif state == "aggregating" then
 	if redis.call("ZCARD", ARGV[3] .. group) == 0 then
 		redis.call("SREM", KEYS[2], group)
 	end
+elseif state == "archived" then
+	-- An archived task can outlive its zset entry after archive trimming.
+	redis.call("ZREM", ARGV[2] .. state, ARGV[1])
 else
 	if redis.call("ZREM", ARGV[2] .. state, ARGV[1]) == 0 then
 		return redis.error_reply("task is not found in zset: " .. tostring(ARGV[2] .. state))
