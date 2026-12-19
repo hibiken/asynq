@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `ExtendLease` no longer moves a task's lease expiration backwards, so a server whose clock runs behind can't shorten a lease set after the task was recovered (#1198)
+
 ## [0.26.0] - 2026-02-03
 
 ### Upgrades

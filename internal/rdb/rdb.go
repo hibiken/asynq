@@ -1464,17 +1464,39 @@ func (r *RDB) ListLeaseExpired(cutoff time.Time, qnames ...string) ([]*base.Task
 	return msgs, nil
 }
 
+// extendLeaseCmd sets the lease expiration of each given task to ARGV[1],
+// but only for tasks already in the lease set and only if it moves the
+// expiration forward (like ZADD XX GT, which needs Redis 6.2+).
+//
+// KEYS[1] -> asynq:{<qname>}:lease
+// ARGV[1] -> new lease expiration time (unix seconds)
+// ARGV[2:] -> task IDs
+var extendLeaseCmd = redis.NewScript(`
+local expireAt = tonumber(ARGV[1])
+for i = 2, #ARGV do
+	local cur = redis.call("ZSCORE", KEYS[1], ARGV[i])
+	if cur and tonumber(cur) < expireAt then
+		redis.call("ZADD", KEYS[1], expireAt, ARGV[i])
+	end
+end
+return redis.status_reply("OK")
+`)
+
 // ExtendLease extends the lease for the given tasks by LeaseDuration (30s).
 // It returns a new expiration time if the operation was successful.
+//
+// A lease is never moved backwards. Otherwise a server whose clock runs
+// behind could shorten a lease that a server with a faster clock set after
+// recovering the task, and the recoverer would reclaim it again while it
+// is still running.
 func (r *RDB) ExtendLease(qname string, ids ...string) (expirationTime time.Time, err error) {
 	expireAt := r.clock.Now().Add(LeaseDuration)
-	var zs []redis.Z
+	argv := make([]interface{}, 0, len(ids)+1)
+	argv = append(argv, expireAt.Unix())
 	for _, id := range ids {
-		zs = append(zs, redis.Z{Member: id, Score: float64(expireAt.Unix())})
+		argv = append(argv, id)
 	}
-	// Use XX option to only update elements that already exist; Don't add new elements
-	// TODO: Consider adding GT option to ensure we only "extend" the lease. Ceveat is that GT is supported from redis v6.2.0 or above.
-	err = r.client.ZAddXX(context.Background(), base.LeaseKey(qname), zs...).Err()
+	err = extendLeaseCmd.Run(context.Background(), r.client, []string{base.LeaseKey(qname)}, argv...).Err()
 	if err != nil {
 		return time.Time{}, err
 	}
