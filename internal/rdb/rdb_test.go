@@ -3069,6 +3069,24 @@ func TestExtendLease(t *testing.T) {
 			},
 		},
 		{
+			desc: "Should not move a lease expiration backwards",
+			lease: map[string][]base.Z{
+				"default": {
+					{Message: t1, Score: now.Add(10 * time.Second).Unix()},
+					{Message: t2, Score: now.Add(LeaseDuration + time.Minute).Unix()},
+				},
+			},
+			qname:              "default",
+			ids:                []string{t1.ID, t2.ID},
+			wantExpirationTime: now.Add(LeaseDuration),
+			wantLease: map[string][]base.Z{
+				"default": {
+					{Message: t1, Score: now.Add(LeaseDuration).Unix()},
+					{Message: t2, Score: now.Add(LeaseDuration + time.Minute).Unix()},
+				},
+			},
+		},
+		{
 			desc: "Should not add a new entry in the lease set",
 			lease: map[string][]base.Z{
 				"default": {
