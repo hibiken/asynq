@@ -1361,7 +1361,9 @@ for _, key in ipairs(staleSetKeys) do
 	for i=1, table.getn(res)-1, 2 do
 		redis.call("ZADD", groupKey, tonumber(res[i+1]), res[i])
 	end
-	redis.call("SADD", KEYS[2], string.sub(groupKey, string.len(ARGV[2])+1))
+	if table.getn(res) > 0 then
+		redis.call("SADD", KEYS[2], string.sub(groupKey, string.len(ARGV[2])+1))
+	end
 	redis.call("DEL", key)
 end
 redis.call("ZREMRANGEBYSCORE", KEYS[1], "-inf", ARGV[1])

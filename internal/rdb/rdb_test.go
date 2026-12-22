@@ -4157,6 +4157,24 @@ func TestReclaimStaleAggregationSets(t *testing.T) {
 				base.AllGroups("default"): {"user:123"},
 			},
 		},
+		{
+			// Stale aggregation set is empty; the group should not be registered.
+			allAggregationSets: map[string][]redis.Z{
+				base.AllAggregationSets("default"): {
+					{Member: base.AggregationSetKey("default", "foo", "set1"), Score: float64(now.Add(-10 * time.Second).Unix())},
+				},
+			},
+			qname: "default",
+			wantGroups: map[string][]redis.Z{
+				base.GroupKey("default", "foo"): {},
+			},
+			wantAllAggregationSets: map[string][]redis.Z{
+				base.AllAggregationSets("default"): {},
+			},
+			wantAllGroups: map[string][]string{
+				base.AllGroups("default"): {},
+			},
+		},
 	}
 
 	for _, tc := range tests {
