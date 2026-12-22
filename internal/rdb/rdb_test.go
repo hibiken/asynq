@@ -4063,6 +4063,7 @@ func TestReclaimStaleAggregationSets(t *testing.T) {
 	m2 := h.NewTaskMessageBuilder().SetQueue("default").SetGroup("foo").Build()
 	m3 := h.NewTaskMessageBuilder().SetQueue("default").SetGroup("bar").Build()
 	m4 := h.NewTaskMessageBuilder().SetQueue("default").SetGroup("qux").Build()
+	m5 := h.NewTaskMessageBuilder().SetQueue("default").SetGroup("user:123").Build()
 
 	// Note: In this test, we're trying out a new way to test RDB by exactly describing how
 	// keys and values are represented in Redis.
@@ -4070,10 +4071,12 @@ func TestReclaimStaleAggregationSets(t *testing.T) {
 		groups                 map[string][]redis.Z // map redis-key to redis-zset
 		aggregationSets        map[string][]redis.Z
 		allAggregationSets     map[string][]redis.Z
+		allGroups              map[string][]string // map redis-key to redis-set
 		qname                  string
 		wantGroups             map[string][]redis.Z
 		wantAggregationSets    map[string][]redis.Z
 		wantAllAggregationSets map[string][]redis.Z
+		wantAllGroups          map[string][]string
 	}{
 		{
 			groups: map[string][]redis.Z{
@@ -4098,6 +4101,9 @@ func TestReclaimStaleAggregationSets(t *testing.T) {
 					{Member: base.AggregationSetKey("default", "bar", "set2"), Score: float64(now.Add(40 * time.Second).Unix())},  // set2 is not expired
 				},
 			},
+			allGroups: map[string][]string{
+				base.AllGroups("default"): {"qux"},
+			},
 			qname: "default",
 			wantGroups: map[string][]redis.Z{
 				base.GroupKey("default", "foo"): {
@@ -4119,6 +4125,55 @@ func TestReclaimStaleAggregationSets(t *testing.T) {
 					{Member: base.AggregationSetKey("default", "bar", "set2"), Score: float64(now.Add(40 * time.Second).Unix())},
 				},
 			},
+			wantAllGroups: map[string][]string{
+				base.AllGroups("default"): {"foo", "qux"},
+			},
+		},
+		{
+			// Group name contains the separator used in redis keys.
+			aggregationSets: map[string][]redis.Z{
+				base.AggregationSetKey("default", "user:123", "set1"): {
+					{Member: m5.ID, Score: float64(now.Add(-3 * time.Minute).Unix())},
+				},
+			},
+			allAggregationSets: map[string][]redis.Z{
+				base.AllAggregationSets("default"): {
+					{Member: base.AggregationSetKey("default", "user:123", "set1"), Score: float64(now.Add(-10 * time.Second).Unix())},
+				},
+			},
+			qname: "default",
+			wantGroups: map[string][]redis.Z{
+				base.GroupKey("default", "user:123"): {
+					{Member: m5.ID, Score: float64(now.Add(-3 * time.Minute).Unix())},
+				},
+			},
+			wantAggregationSets: map[string][]redis.Z{
+				base.AggregationSetKey("default", "user:123", "set1"): {},
+			},
+			wantAllAggregationSets: map[string][]redis.Z{
+				base.AllAggregationSets("default"): {},
+			},
+			wantAllGroups: map[string][]string{
+				base.AllGroups("default"): {"user:123"},
+			},
+		},
+		{
+			// Stale aggregation set is empty; the group should not be registered.
+			allAggregationSets: map[string][]redis.Z{
+				base.AllAggregationSets("default"): {
+					{Member: base.AggregationSetKey("default", "foo", "set1"), Score: float64(now.Add(-10 * time.Second).Unix())},
+				},
+			},
+			qname: "default",
+			wantGroups: map[string][]redis.Z{
+				base.GroupKey("default", "foo"): {},
+			},
+			wantAllAggregationSets: map[string][]redis.Z{
+				base.AllAggregationSets("default"): {},
+			},
+			wantAllGroups: map[string][]string{
+				base.AllGroups("default"): {},
+			},
 		},
 	}
 
@@ -4127,6 +4182,7 @@ func TestReclaimStaleAggregationSets(t *testing.T) {
 		h.SeedRedisZSets(t, r.client, tc.groups)
 		h.SeedRedisZSets(t, r.client, tc.aggregationSets)
 		h.SeedRedisZSets(t, r.client, tc.allAggregationSets)
+		h.SeedRedisSets(t, r.client, tc.allGroups)
 
 		if err := r.ReclaimStaleAggregationSets(tc.qname); err != nil {
 			t.Errorf("ReclaimStaleAggregationSets returned error: %v", err)
@@ -4136,6 +4192,7 @@ func TestReclaimStaleAggregationSets(t *testing.T) {
 		h.AssertRedisZSets(t, r.client, tc.wantGroups)
 		h.AssertRedisZSets(t, r.client, tc.wantAggregationSets)
 		h.AssertRedisZSets(t, r.client, tc.wantAllAggregationSets)
+		h.AssertRedisSets(t, r.client, tc.wantAllGroups)
 	}
 }
 
