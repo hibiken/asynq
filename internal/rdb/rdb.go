@@ -1348,8 +1348,10 @@ func (r *RDB) DeleteAggregationSet(ctx context.Context, qname, gname, setID stri
 }
 
 // KEYS[1] -> asynq:{<qname>}:aggregation_sets
+// KEYS[2] -> asynq:{<qname>}:groups
 // -------
 // ARGV[1] -> current time in unix time
+// ARGV[2] -> group key prefix
 var reclaimStateAggregationSetsCmd = redis.NewScript(`
 local staleSetKeys = redis.call("ZRANGEBYSCORE", KEYS[1], "-inf", ARGV[1])
 for _, key in ipairs(staleSetKeys) do
@@ -1359,6 +1361,7 @@ for _, key in ipairs(staleSetKeys) do
 	for i=1, table.getn(res)-1, 2 do
 		redis.call("ZADD", groupKey, tonumber(res[i+1]), res[i])
 	end
+	redis.call("SADD", KEYS[2], string.sub(groupKey, string.len(ARGV[2])+1))
 	redis.call("DEL", key)
 end
 redis.call("ZREMRANGEBYSCORE", KEYS[1], "-inf", ARGV[1])
@@ -1369,8 +1372,15 @@ return redis.status_reply("OK")
 // reclaim tasks in the stale aggregation set by putting them back in the group.
 func (r *RDB) ReclaimStaleAggregationSets(qname string) error {
 	var op errors.Op = "RDB.ReclaimStaleAggregationSets"
-	return r.runScript(context.Background(), op, reclaimStateAggregationSetsCmd,
-		[]string{base.AllAggregationSets(qname)}, r.clock.Now().Unix())
+	keys := []string{
+		base.AllAggregationSets(qname),
+		base.AllGroups(qname),
+	}
+	argv := []interface{}{
+		r.clock.Now().Unix(),
+		base.GroupKeyPrefix(qname),
+	}
+	return r.runScript(context.Background(), op, reclaimStateAggregationSetsCmd, keys, argv...)
 }
 
 // KEYS[1] -> asynq:{<qname>}:completed
