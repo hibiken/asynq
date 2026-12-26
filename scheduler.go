@@ -262,9 +262,6 @@ func (s *Scheduler) Start() error {
 	}
 	s.logger.Info("Scheduler starting")
 	s.logger.Infof("Scheduler timezone is set to %v", s.location)
-	s.cron.Start()
-	s.wg.Add(1)
-	go s.runHeartbeater()
 	return nil
 }
 
@@ -280,6 +277,13 @@ func (s *Scheduler) start() error {
 		return fmt.Errorf("asynq: the scheduler has already been stopped")
 	}
 	s.state.value = srvStateActive
+	// Keep the state lock until the cron goroutine and heartbeater have both
+	// been started. Shutdown takes the same lock before stopping either one.
+	// Starting the heartbeater while holding the lock also ensures Shutdown
+	// cannot observe the wait group before its goroutine has been launched.
+	s.cron.Start()
+	s.wg.Add(1)
+	go s.runHeartbeater()
 	return nil
 }
 

@@ -101,6 +101,38 @@ func TestSchedulerRegister(t *testing.T) {
 	}
 }
 
+func TestSchedulerStartShutdownConcurrent(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		scheduler := NewScheduler(getRedisConnOpt(t), &SchedulerOpts{LogLevel: FatalLevel})
+		startDone := make(chan struct{})
+		shutdownDone := make(chan struct{})
+
+		go func() {
+			_ = scheduler.Start()
+			close(startDone)
+		}()
+		go func() {
+			scheduler.Shutdown()
+			close(shutdownDone)
+		}()
+
+		select {
+		case <-startDone:
+		case <-time.After(time.Second):
+			t.Fatal("Scheduler.Start did not return")
+		}
+		select {
+		case <-shutdownDone:
+		case <-time.After(time.Second):
+			t.Fatal("Scheduler.Shutdown did not return")
+		}
+
+		// Shutdown may have observed the scheduler before Start acquired the
+		// state lock. Make sure the scheduler is closed before the iteration ends.
+		scheduler.Shutdown()
+	}
+}
+
 func TestSchedulerWhenRedisDown(t *testing.T) {
 	var (
 		mu      sync.Mutex
