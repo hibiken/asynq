@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hibiken/asynq/internal/base"
+	"github.com/hibiken/asynq/internal/errors"
 	"github.com/hibiken/asynq/internal/rdb"
 	"github.com/hibiken/asynq/internal/testbroker"
 	"github.com/hibiken/asynq/internal/testutil"
@@ -142,6 +144,91 @@ func TestServerErrServerRunning(t *testing.T) {
 		t.Error("Calling (*Server).Start(handler) on already running server did not return error")
 	}
 	srv.Shutdown()
+}
+
+type startTestBroker struct {
+	base.Broker
+	tasks chan *base.TaskMessage
+}
+
+func (b *startTestBroker) Dequeue(...string) (*base.TaskMessage, time.Time, error) {
+	select {
+	case msg := <-b.tasks:
+		return msg, time.Now().Add(time.Minute), nil
+	default:
+		return nil, time.Time{}, errors.ErrNoProcessableTask
+	}
+}
+
+func (*startTestBroker) Done(context.Context, *base.TaskMessage) error { return nil }
+
+type countingHandler struct {
+	calls int
+}
+
+func (h *countingHandler) ProcessTask(context.Context, *Task) error {
+	h.calls++
+	return nil
+}
+
+func TestServerStartRejectedKeepsHandler(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	srv := NewServerFromRedisClient(nil, Config{
+		Concurrency:       1,
+		TaskCheckInterval: time.Millisecond,
+		LogLevel:          FatalLevel,
+	})
+	// Keep background services offline while the processor consumes real tasks.
+	offline := testbroker.NewTestBroker(nil)
+	offline.Sleep()
+	srv.heartbeater.broker = offline
+	srv.subscriber.broker = offline
+	srv.recoverer.broker = offline
+	srv.forwarder.broker = offline
+	srv.janitor.broker = offline
+	tasks := make(chan *base.TaskMessage)
+	srv.processor.broker = &startTestBroker{Broker: offline, tasks: tasks}
+
+	h1, h2 := new(countingHandler), new(countingHandler)
+	if err := srv.Start(h1); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Shutdown()
+
+	// Each handoff lets Start race with the worker reading the handler.
+	// With one worker, the next handoff waits for the previous task to finish.
+	const n = 10
+	timeout := time.After(5 * time.Second)
+	for i := range n {
+		select {
+		case tasks <- testutil.NewTaskMessage("test", nil):
+		case <-timeout:
+			t.Fatalf("processor dequeued only %d of %d tasks", i, n)
+		}
+		if err := srv.Start(h2); err == nil {
+			t.Fatal("Start succeeded on a running server")
+		}
+	}
+
+	srv.Stop()
+	if err := srv.Start(h2); err == nil {
+		t.Error("Start succeeded on a stopped server")
+	}
+	if srv.processor.handler != h1 {
+		t.Error("rejected Start replaced the handler on a stopped server")
+	}
+
+	srv.Shutdown()
+	if err := srv.Start(h2); err != ErrServerClosed {
+		t.Errorf("Start on a closed server returned %v, want ErrServerClosed", err)
+	}
+	if srv.processor.handler != h1 {
+		t.Error("rejected Start replaced the handler on a closed server")
+	}
+	if h1.calls != n || h2.calls != 0 {
+		t.Errorf("handler calls: h1 = %d, h2 = %d, want h1 = %d, h2 = 0", h1.calls, h2.calls, n)
+	}
 }
 
 func TestServerWithRedisDown(t *testing.T) {
