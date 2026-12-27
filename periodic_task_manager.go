@@ -92,6 +92,10 @@ func (c *PeriodicTaskConfig) hash() string {
 	_, _ = h.Write([]byte(c.Cronspec))
 	_, _ = h.Write([]byte(c.Task.Type()))
 	h.Write(c.Task.Payload())
+	// The task carries its own headers and options. fmt prints maps sorted by key.
+	taskOpts := stringifyOptions(c.Task.Options())
+	sort.Strings(taskOpts)
+	_, _ = fmt.Fprintf(h, "%q%q", c.Task.Headers(), taskOpts)
 	opts := stringifyOptions(c.Opts)
 	sort.Strings(opts)
 	for _, opt := range opts {
