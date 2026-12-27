@@ -1104,6 +1104,47 @@ func TestClientEnqueueUnique(t *testing.T) {
 	}
 }
 
+func TestClientEnqueueUniqueWithConflictingTaskID(t *testing.T) {
+	tests := []struct {
+		name      string
+		opts      []Option
+		wantState TaskState
+	}{
+		{"immediate", nil, TaskStatePending},
+		{"ProcessIn", []Option{ProcessIn(time.Hour)}, TaskStateScheduled},
+		{"ProcessAt", []Option{ProcessAt(time.Now().Add(time.Hour))}, TaskStateScheduled},
+		{"Group", []Option{Group("reports")}, TaskStateAggregating},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r := setup(t)
+			t.Cleanup(func() {
+				if err := r.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			client := NewClientFromRedisClient(r)
+			monday := NewTask("report", []byte("monday"), tc.opts...)
+			tuesday := NewTask("report", []byte("tuesday"), tc.opts...)
+
+			if _, err := client.Enqueue(monday, TaskID("id1"), Unique(time.Minute)); err != nil {
+				t.Fatalf("Enqueue(monday, id1) failed: %v", err)
+			}
+			if _, err := client.Enqueue(tuesday, TaskID("id1"), Unique(time.Minute)); !errors.Is(err, ErrTaskIDConflict) {
+				t.Fatalf("Enqueue(tuesday, id1) returned %v, want %v", err, ErrTaskIDConflict)
+			}
+			info, err := client.Enqueue(tuesday, TaskID("id2"), Unique(time.Minute))
+			if err != nil {
+				t.Fatalf("Enqueue(tuesday, id2) failed: %v", err)
+			}
+			if info.ID != "id2" || info.State != tc.wantState {
+				t.Errorf("Enqueue(tuesday, id2) returned ID %q, state %v, want id2, %v", info.ID, info.State, tc.wantState)
+			}
+		})
+	}
+}
+
 func TestClientEnqueueUniqueWithProcessInOption(t *testing.T) {
 	r := setup(t)
 	c := NewClient(getRedisConnOpt(t))
