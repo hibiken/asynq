@@ -443,8 +443,8 @@ func TestEnqueueUnique(t *testing.T) {
 			t.Errorf("%q is not a member of SET %q", tc.msg.Queue, base.AllQueues)
 		}
 
-		// Enqueue the second message, should fail.
-		got := r.EnqueueUnique(context.Background(), tc.msg, tc.ttl)
+		// A duplicate takes precedence over an ID conflict and must not extend the lock.
+		got := r.EnqueueUnique(context.Background(), tc.msg, 2*tc.ttl)
 		if !errors.Is(got, errors.ErrDuplicateTask) {
 			t.Errorf("Second message: (*RDB).EnqueueUnique(msg, ttl) = %v, want %v", got, errors.ErrDuplicateTask)
 			continue
@@ -454,6 +454,17 @@ func TestEnqueueUnique(t *testing.T) {
 			t.Errorf("TTL %q = %v, want %v", tc.msg.UniqueKey, gotTTL, tc.ttl)
 			continue
 		}
+	}
+}
+
+func checkUniqueKeyAbsent(t *testing.T, r *RDB, key string) {
+	t.Helper()
+	n, err := r.client.Exists(context.Background(), key).Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Errorf("task ID conflict left uniqueness key %q in Redis", key)
 	}
 }
 
@@ -492,6 +503,13 @@ func TestEnqueueUniqueTaskIdConflictError(t *testing.T) {
 		if err := r.EnqueueUnique(context.Background(), tc.secondMsg, ttl); !errors.Is(err, errors.ErrTaskIdConflict) {
 			t.Errorf("Second message: EnqueueUnique returned %v, want %v", err, errors.ErrTaskIdConflict)
 			continue
+		}
+		checkUniqueKeyAbsent(t, r, tc.secondMsg.UniqueKey)
+
+		thirdMsg := *tc.secondMsg
+		thirdMsg.ID = "free_id"
+		if err := r.EnqueueUnique(context.Background(), &thirdMsg, ttl); err != nil {
+			t.Errorf("EnqueueUnique with a free ID failed: %v", err)
 		}
 	}
 }
@@ -1545,7 +1563,8 @@ func TestAddToGroupUnique(t *testing.T) {
 			t.Errorf("%q is not a member of SET %q", tc.msg.Queue, base.AllQueues)
 		}
 
-		got := r.AddToGroupUnique(ctx, tc.msg, tc.groupKey, tc.ttl)
+		// A duplicate takes precedence over an ID conflict and must not extend the lock.
+		got := r.AddToGroupUnique(ctx, tc.msg, tc.groupKey, 2*tc.ttl)
 		if !errors.Is(got, errors.ErrDuplicateTask) {
 			t.Errorf("Second message: r.AddGroupUnique(ctx, msg, %q) = %v, want %v",
 				tc.groupKey, got, errors.ErrDuplicateTask)
@@ -1565,18 +1584,11 @@ func TestAddToGroupUniqueTaskIdConflictError(t *testing.T) {
 	defer r.Close()
 
 	ctx := context.Background()
-	m1 := base.TaskMessage{
-		ID:        "custom_id",
-		Type:      "foo",
-		Payload:   nil,
-		UniqueKey: "unique_key_one",
-	}
-	m2 := base.TaskMessage{
-		ID:        "custom_id",
-		Type:      "bar",
-		Payload:   nil,
-		UniqueKey: "unique_key_two",
-	}
+	m1 := h.NewTaskMessage("report", []byte("monday"))
+	m1.UniqueKey = base.UniqueKey(m1.Queue, m1.Type, m1.Payload)
+	m2 := h.NewTaskMessage("report", []byte("tuesday"))
+	m2.ID = m1.ID
+	m2.UniqueKey = base.UniqueKey(m2.Queue, m2.Type, m2.Payload)
 	const groupKey = "mygroup"
 	const ttl = 30 * time.Second
 
@@ -1584,7 +1596,7 @@ func TestAddToGroupUniqueTaskIdConflictError(t *testing.T) {
 		firstMsg  *base.TaskMessage
 		secondMsg *base.TaskMessage
 	}{
-		{firstMsg: &m1, secondMsg: &m2},
+		{firstMsg: m1, secondMsg: m2},
 	}
 
 	for _, tc := range tests {
@@ -1597,6 +1609,13 @@ func TestAddToGroupUniqueTaskIdConflictError(t *testing.T) {
 		if err := r.AddToGroupUnique(ctx, tc.secondMsg, groupKey, ttl); !errors.Is(err, errors.ErrTaskIdConflict) {
 			t.Errorf("Second message: AddToGroupUnique returned %v, want %v", err, errors.ErrTaskIdConflict)
 			continue
+		}
+		checkUniqueKeyAbsent(t, r, tc.secondMsg.UniqueKey)
+
+		thirdMsg := *tc.secondMsg
+		thirdMsg.ID = "free_id"
+		if err := r.AddToGroupUnique(ctx, &thirdMsg, groupKey, ttl); err != nil {
+			t.Errorf("AddToGroupUnique with a free ID failed: %v", err)
 		}
 	}
 }
@@ -1769,8 +1788,8 @@ func TestScheduleUnique(t *testing.T) {
 			t.Errorf("%q is not a member of SET %q", tc.msg.Queue, base.AllQueues)
 		}
 
-		// Enqueue the second message, should fail.
-		got := r.ScheduleUnique(context.Background(), tc.msg, tc.processAt, tc.ttl)
+		// A duplicate takes precedence over an ID conflict and must not extend the lock.
+		got := r.ScheduleUnique(context.Background(), tc.msg, tc.processAt, 2*tc.ttl)
 		if !errors.Is(got, errors.ErrDuplicateTask) {
 			t.Errorf("Second task: %s = %v, want %v", desc, got, errors.ErrDuplicateTask)
 			continue
@@ -1820,6 +1839,13 @@ func TestScheduleUniqueTaskIdConflictError(t *testing.T) {
 		if err := r.ScheduleUnique(context.Background(), tc.secondMsg, processAt, ttl); !errors.Is(err, errors.ErrTaskIdConflict) {
 			t.Errorf("Second message: ScheduleUnique returned %v, want %v", err, errors.ErrTaskIdConflict)
 			continue
+		}
+		checkUniqueKeyAbsent(t, r, tc.secondMsg.UniqueKey)
+
+		thirdMsg := *tc.secondMsg
+		thirdMsg.ID = "free_id"
+		if err := r.ScheduleUnique(context.Background(), &thirdMsg, processAt, ttl); err != nil {
+			t.Errorf("ScheduleUnique with a free ID failed: %v", err)
 		}
 	}
 }

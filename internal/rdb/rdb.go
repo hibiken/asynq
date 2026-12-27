@@ -267,13 +267,13 @@ func (r *RDB) BatchEnqueue(ctx context.Context, items []base.BatchEnqueueItem) (
 // Returns 0 if task ID conflicts with another task
 // Returns -1 if task unique key already exists
 var enqueueUniqueCmd = redis.NewScript(`
-local ok = redis.call("SET", KEYS[1], ARGV[1], "NX", "EX", ARGV[2])
-if not ok then
+if redis.call("EXISTS", KEYS[1]) == 1 then
   return -1
 end
 if redis.call("EXISTS", KEYS[2]) == 1 then
   return 0
 end
+redis.call("SET", KEYS[1], ARGV[1], "EX", ARGV[2])
 redis.call("HSET", KEYS[2],
            "msg", ARGV[3],
            "state", "pending",
@@ -692,13 +692,13 @@ func (r *RDB) AddToGroup(ctx context.Context, msg *base.TaskMessage, groupKey st
 // Returns 0 if task ID already exists
 // Returns -1 if task unique key already exists
 var addToGroupUniqueCmd = redis.NewScript(`
-local ok = redis.call("SET", KEYS[4], ARGV[2], "NX", "EX", ARGV[5])
-if not ok then
+if redis.call("EXISTS", KEYS[4]) == 1 then
   return -1
 end
 if redis.call("EXISTS", KEYS[1]) == 1 then
-	return 0
+  return 0
 end
+redis.call("SET", KEYS[4], ARGV[2], "EX", ARGV[5])
 redis.call("HSET", KEYS[1],
            "msg", ARGV[1],
            "state", "aggregating",
@@ -813,13 +813,13 @@ func (r *RDB) Schedule(ctx context.Context, msg *base.TaskMessage, processAt tim
 // Returns 0 if task ID already exists
 // Returns -1 if task unique key already exists
 var scheduleUniqueCmd = redis.NewScript(`
-local ok = redis.call("SET", KEYS[1], ARGV[1], "NX", "EX", ARGV[2])
-if not ok then
+if redis.call("EXISTS", KEYS[1]) == 1 then
   return -1
 end
 if redis.call("EXISTS", KEYS[2]) == 1 then
   return 0
 end
+redis.call("SET", KEYS[1], ARGV[1], "EX", ARGV[2])
 redis.call("HSET", KEYS[2],
            "msg", ARGV[4],
            "state", "scheduled",
