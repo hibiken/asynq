@@ -231,6 +231,54 @@ func TestPeriodicTaskConfigHash(t *testing.T) {
 			},
 			isSame: false,
 		},
+		{
+			desc: "with task options (different order)",
+			a: &PeriodicTaskConfig{
+				Cronspec: "* * * * *",
+				Task:     NewTask("foo", nil, Unique(5*time.Minute), Queue("myqueue")),
+			},
+			b: &PeriodicTaskConfig{
+				Cronspec: "* * * * *",
+				Task:     NewTask("foo", nil, Queue("myqueue"), Unique(5*time.Minute)),
+			},
+			isSame: true,
+		},
+		{
+			desc: "with task headers",
+			a: &PeriodicTaskConfig{
+				Cronspec: "* * * * *",
+				Task:     NewTaskWithHeaders("foo", nil, map[string]string{"k1": "v1", "k2": "v2"}),
+			},
+			b: &PeriodicTaskConfig{
+				Cronspec: "* * * * *",
+				Task:     NewTaskWithHeaders("foo", nil, map[string]string{"k2": "v2", "k1": "v1"}),
+			},
+			isSame: true,
+		},
+		{
+			desc: "with different task options",
+			a: &PeriodicTaskConfig{
+				Cronspec: "* * * * *",
+				Task:     NewTask("foo", nil, Queue("low")),
+			},
+			b: &PeriodicTaskConfig{
+				Cronspec: "* * * * *",
+				Task:     NewTask("foo", nil, Queue("high")),
+			},
+			isSame: false,
+		},
+		{
+			desc: "with different task headers",
+			a: &PeriodicTaskConfig{
+				Cronspec: "* * * * *",
+				Task:     NewTaskWithHeaders("foo", nil, map[string]string{"version": "v1"}),
+			},
+			b: &PeriodicTaskConfig{
+				Cronspec: "* * * * *",
+				Task:     NewTaskWithHeaders("foo", nil, map[string]string{"version": "v2"}),
+			},
+			isSame: false,
+		},
 	}
 
 	for _, tc := range tests {
@@ -313,6 +361,49 @@ func TestPeriodicTaskManager(t *testing.T) {
 	want = []*cronEntry{}
 	if diff := cmp.Diff(want, got, sortCronEntry); diff != "" {
 		t.Errorf("Diff found in scheduler's registered entries: %s", diff)
+	}
+}
+
+func TestPeriodicTaskManagerSyncTaskOptionsAndHeaders(t *testing.T) {
+	newConfigs := func(queue, version string) []*PeriodicTaskConfig {
+		return []*PeriodicTaskConfig{
+			{Task: NewTask("task1", nil, Queue(queue)), Cronspec: "* * * * 1"},
+			{Task: NewTaskWithHeaders("task2", nil, map[string]string{"version": version}), Cronspec: "* * * * 2"},
+		}
+	}
+	provider := &FakeConfigProvider{cfgs: newConfigs("low", "v1")}
+	mgr, err := NewPeriodicTaskManager(PeriodicTaskManagerOpts{
+		RedisConnOpt:               getRedisConnOpt(t),
+		PeriodicTaskConfigProvider: provider,
+	})
+	if err != nil {
+		t.Fatalf("Failed to initialize PeriodicTaskManager: %v", err)
+	}
+	defer mgr.s.client.Close()
+	if err := mgr.initialSync(); err != nil {
+		t.Fatalf("Failed to sync the initial configs: %v", err)
+	}
+
+	want := newConfigs("high", "v2")
+	provider.SetConfigs(want)
+	mgr.sync()
+
+	got := make(map[string]*Task)
+	for _, e := range mgr.s.cron.Entries() {
+		task := e.Job.(*enqueueJob).task
+		got[task.Type()] = task
+	}
+	if len(got) != len(want) || len(mgr.s.cron.Entries()) != len(want) {
+		t.Fatalf("Scheduler has %d entries, want %d", len(mgr.s.cron.Entries()), len(want))
+	}
+	for _, c := range want {
+		task := got[c.Task.Type()]
+		if diff := cmp.Diff(stringifyOptions(c.Task.Options()), stringifyOptions(task.Options())); diff != "" {
+			t.Errorf("%s: scheduled with stale options (-want,+got):\n%s", c.Task.Type(), diff)
+		}
+		if diff := cmp.Diff(c.Task.Headers(), task.Headers()); diff != "" {
+			t.Errorf("%s: scheduled with stale headers (-want,+got):\n%s", c.Task.Type(), diff)
+		}
 	}
 }
 
