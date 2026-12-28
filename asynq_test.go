@@ -191,6 +191,18 @@ func TestParseRedisURI(t *testing.T) {
 				DB:               7,
 			},
 		},
+		{
+			"redis://localhost:6379/",
+			RedisClientOpt{Addr: "localhost:6379", DB: 0},
+		},
+		{
+			"redis-sentinel://localhost:5000,localhost:5001,localhost:5002/?master=mymaster",
+			RedisFailoverClientOpt{
+				MasterName:    "mymaster",
+				SentinelAddrs: []string{"localhost:5000", "localhost:5001", "localhost:5002"},
+				DB:            0,
+			},
+		},
 	}
 
 	for _, tc := range tests {
@@ -234,6 +246,26 @@ func TestParseRedisURIErrors(t *testing.T) {
 		{
 			"non integer for db number for sentinel",
 			"redis-sentinel://localhost:5000/abc?master=mymaster",
+		},
+		{
+			"extra path segment after db number",
+			"redis://localhost:6379/1/extra",
+		},
+		{
+			"negative db number",
+			"redis://localhost:6379/-1",
+		},
+		{
+			"extra path segment after sentinel db number",
+			"redis-sentinel://localhost:5000/1/extra?master=mymaster",
+		},
+		{
+			"negative sentinel db number",
+			"redis-sentinel://localhost:5000/-1?master=mymaster",
+		},
+		{
+			"negative db number for socket",
+			"redis-socket:///some/path/to/redis?db=-1",
 		},
 	}
 

@@ -493,17 +493,32 @@ func ParseRedisURI(uri string) (RedisConnOpt, error) {
 	}
 }
 
+// parseRedisDBPath parses the database number from a redis or
+// redis-sentinel URI path. An empty path and a bare "/" both select
+// database 0. Any other path must consist of a single non-negative
+// database number; extra path segments are rejected instead of being
+// silently ignored.
+func parseRedisDBPath(path string) (int, error) {
+	trimmed := strings.Trim(path, "/")
+	if trimmed == "" {
+		return 0, nil
+	}
+	if strings.Contains(trimmed, "/") {
+		return 0, fmt.Errorf("database number should be the only segment of the path")
+	}
+	db, err := strconv.Atoi(trimmed)
+	if err != nil || db < 0 {
+		return 0, fmt.Errorf("database number should be a non-negative number")
+	}
+	return db, nil
+}
+
 func parseRedisURI(u *url.URL) (RedisConnOpt, error) {
-	var db int
-	var err error
 	var redisConnOpt RedisClientOpt
 
-	if len(u.Path) > 0 {
-		xs := strings.Split(strings.Trim(u.Path, "/"), "/")
-		db, err = strconv.Atoi(xs[0])
-		if err != nil {
-			return nil, fmt.Errorf("asynq: could not parse redis uri: database number should be the first segment of the path")
-		}
+	db, err := parseRedisDBPath(u.Path)
+	if err != nil {
+		return nil, fmt.Errorf("asynq: could not parse redis uri: %w", err)
 	}
 	var password string
 	if v, ok := u.User.Password(); ok {
@@ -536,8 +551,8 @@ func parseRedisSocketURI(u *url.URL) (RedisConnOpt, error) {
 	var err error
 	if n := q.Get("db"); n != "" {
 		db, err = strconv.Atoi(n)
-		if err != nil {
-			return nil, fmt.Errorf("%s: query param `db` should be a number", errPrefix)
+		if err != nil || db < 0 {
+			return nil, fmt.Errorf("%s: query param `db` should be a non-negative number", errPrefix)
 		}
 	}
 	var password string
@@ -550,14 +565,9 @@ func parseRedisSocketURI(u *url.URL) (RedisConnOpt, error) {
 func parseRedisSentinelURI(u *url.URL) (RedisConnOpt, error) {
 	addrs := strings.Split(u.Host, ",")
 	master := u.Query().Get("master")
-	var db int
-	var err error
-	if len(u.Path) > 0 {
-		xs := strings.Split(strings.Trim(u.Path, "/"), "/")
-		db, err = strconv.Atoi(xs[0])
-		if err != nil {
-			return nil, fmt.Errorf("asynq: could not parse redis sentinel uri: database number should be the first segment of the path")
-		}
+	db, err := parseRedisDBPath(u.Path)
+	if err != nil {
+		return nil, fmt.Errorf("asynq: could not parse redis sentinel uri: %w", err)
 	}
 	var password string
 	if v, ok := u.User.Password(); ok {
