@@ -82,6 +82,13 @@ func (r *RDB) runScriptWithErrorCode(ctx context.Context, op errors.Op, script *
 	return n, nil
 }
 
+// newEnqueueID returns an ID for one call that adds a task. It is stored with the task,
+// so that a script that runs again because its reply was lost can recognize its own task.
+func newEnqueueID() string {
+	id := uuid.New()
+	return string(id[:])
+}
+
 // enqueueCmd enqueues a given task message.
 //
 // Input:
@@ -91,16 +98,21 @@ func (r *RDB) runScriptWithErrorCode(ctx context.Context, op errors.Op, script *
 // ARGV[1] -> task message data
 // ARGV[2] -> task ID
 // ARGV[3] -> current unix time in nsec
+// ARGV[4] -> enqueue ID
 //
 // Output:
 // Returns 1 if successfully enqueued
 // Returns 0 if task ID already exists
 var enqueueCmd = redis.NewScript(`
+if redis.call("HGET", KEYS[1], "enqueue_id") == ARGV[4] then
+	return 1
+end
 if redis.call("EXISTS", KEYS[1]) == 1 then
 	return 0
 end
 redis.call("HSET", KEYS[1],
            "msg", ARGV[1],
+           "enqueue_id", ARGV[4],
            "state", "pending",
            "pending_since", ARGV[3])
 redis.call("LPUSH", KEYS[2], ARGV[2])
@@ -128,6 +140,7 @@ func (r *RDB) Enqueue(ctx context.Context, msg *base.TaskMessage) error {
 		encoded,
 		msg.ID,
 		r.clock.Now().UnixNano(),
+		newEnqueueID(),
 	}
 	n, err := r.runScriptWithErrorCode(ctx, op, enqueueCmd, keys, argv...)
 	if err != nil {
@@ -213,14 +226,14 @@ func (r *RDB) BatchEnqueue(ctx context.Context, items []base.BatchEnqueueItem) (
 				base.TaskKey(item.Msg.Queue, item.Msg.ID),
 				base.PendingKey(item.Msg.Queue),
 			}
-			argv := []interface{}{encoded, item.Msg.ID, now}
+			argv := []interface{}{encoded, item.Msg.ID, now, newEnqueueID()}
 			enqueueCmd.Run(ctx, pipe, keys, argv...)
 		} else {
 			keys := []string{
 				base.TaskKey(item.Msg.Queue, item.Msg.ID),
 				base.ScheduledKey(item.Msg.Queue),
 			}
-			argv := []interface{}{encoded, item.ProcessAt.Unix(), item.Msg.ID}
+			argv := []interface{}{encoded, item.ProcessAt.Unix(), item.Msg.ID, newEnqueueID()}
 			scheduleCmd.Run(ctx, pipe, keys, argv...)
 		}
 		scriptIdxs = append(scriptIdxs, pipeLen)
@@ -261,12 +274,16 @@ func (r *RDB) BatchEnqueue(ctx context.Context, items []base.BatchEnqueueItem) (
 // ARGV[2] -> uniqueness lock TTL
 // ARGV[3] -> task message data
 // ARGV[4] -> current unix time in nsec
+// ARGV[5] -> enqueue ID
 //
 // Output:
 // Returns 1 if successfully enqueued
 // Returns 0 if task ID conflicts with another task
 // Returns -1 if task unique key already exists
 var enqueueUniqueCmd = redis.NewScript(`
+if redis.call("HGET", KEYS[2], "enqueue_id") == ARGV[5] then
+  return 1
+end
 local ok = redis.call("SET", KEYS[1], ARGV[1], "NX", "EX", ARGV[2])
 if not ok then
   return -1
@@ -276,6 +293,7 @@ if redis.call("EXISTS", KEYS[2]) == 1 then
 end
 redis.call("HSET", KEYS[2],
            "msg", ARGV[3],
+           "enqueue_id", ARGV[5],
            "state", "pending",
            "pending_since", ARGV[4],
            "unique_key", KEYS[1])
@@ -307,6 +325,7 @@ func (r *RDB) EnqueueUnique(ctx context.Context, msg *base.TaskMessage, ttl time
 		int(ttl.Seconds()),
 		encoded,
 		r.clock.Now().UnixNano(),
+		newEnqueueID(),
 	}
 	n, err := r.runScriptWithErrorCode(ctx, op, enqueueUniqueCmd, keys, argv...)
 	if err != nil {
@@ -626,16 +645,21 @@ func (r *RDB) Requeue(ctx context.Context, msg *base.TaskMessage) error {
 // ARGV[2] -> task ID
 // ARGV[3] -> current time in Unix time
 // ARGV[4] -> group key
+// ARGV[5] -> enqueue ID
 //
 // Output:
 // Returns 1 if successfully added
 // Returns 0 if task ID already exists
 var addToGroupCmd = redis.NewScript(`
+if redis.call("HGET", KEYS[1], "enqueue_id") == ARGV[5] then
+	return 1
+end
 if redis.call("EXISTS", KEYS[1]) == 1 then
 	return 0
 end
 redis.call("HSET", KEYS[1],
            "msg", ARGV[1],
+           "enqueue_id", ARGV[5],
            "state", "aggregating",
 	       "group", ARGV[4])
 redis.call("ZADD", KEYS[2], ARGV[3], ARGV[2])
@@ -665,6 +689,7 @@ func (r *RDB) AddToGroup(ctx context.Context, msg *base.TaskMessage, groupKey st
 		msg.ID,
 		r.clock.Now().Unix(),
 		groupKey,
+		newEnqueueID(),
 	}
 	n, err := r.runScriptWithErrorCode(ctx, op, addToGroupCmd, keys, argv...)
 	if err != nil {
@@ -686,12 +711,16 @@ func (r *RDB) AddToGroup(ctx context.Context, msg *base.TaskMessage, groupKey st
 // ARGV[3] -> current time in Unix time
 // ARGV[4] -> group key
 // ARGV[5] -> uniqueness lock TTL
+// ARGV[6] -> enqueue ID
 //
 // Output:
 // Returns 1 if successfully added
 // Returns 0 if task ID already exists
 // Returns -1 if task unique key already exists
 var addToGroupUniqueCmd = redis.NewScript(`
+if redis.call("HGET", KEYS[1], "enqueue_id") == ARGV[6] then
+	return 1
+end
 local ok = redis.call("SET", KEYS[4], ARGV[2], "NX", "EX", ARGV[5])
 if not ok then
   return -1
@@ -701,6 +730,7 @@ if redis.call("EXISTS", KEYS[1]) == 1 then
 end
 redis.call("HSET", KEYS[1],
            "msg", ARGV[1],
+           "enqueue_id", ARGV[6],
            "state", "aggregating",
 	       "group", ARGV[4])
 redis.call("ZADD", KEYS[2], ARGV[3], ARGV[2])
@@ -732,6 +762,7 @@ func (r *RDB) AddToGroupUnique(ctx context.Context, msg *base.TaskMessage, group
 		r.clock.Now().Unix(),
 		groupKey,
 		int(ttl.Seconds()),
+		newEnqueueID(),
 	}
 	n, err := r.runScriptWithErrorCode(ctx, op, addToGroupUniqueCmd, keys, argv...)
 	if err != nil {
@@ -752,16 +783,21 @@ func (r *RDB) AddToGroupUnique(ctx context.Context, msg *base.TaskMessage, group
 // ARGV[1] -> task message data
 // ARGV[2] -> process_at time in Unix time
 // ARGV[3] -> task ID
+// ARGV[4] -> enqueue ID
 //
 // Output:
 // Returns 1 if successfully enqueued
 // Returns 0 if task ID already exists
 var scheduleCmd = redis.NewScript(`
+if redis.call("HGET", KEYS[1], "enqueue_id") == ARGV[4] then
+	return 1
+end
 if redis.call("EXISTS", KEYS[1]) == 1 then
 	return 0
 end
 redis.call("HSET", KEYS[1],
            "msg", ARGV[1],
+           "enqueue_id", ARGV[4],
            "state", "scheduled")
 redis.call("ZADD", KEYS[2], ARGV[2], ARGV[3])
 return 1
@@ -788,6 +824,7 @@ func (r *RDB) Schedule(ctx context.Context, msg *base.TaskMessage, processAt tim
 		encoded,
 		processAt.Unix(),
 		msg.ID,
+		newEnqueueID(),
 	}
 	n, err := r.runScriptWithErrorCode(ctx, op, scheduleCmd, keys, argv...)
 	if err != nil {
@@ -807,12 +844,16 @@ func (r *RDB) Schedule(ctx context.Context, msg *base.TaskMessage, processAt tim
 // ARGV[2] -> uniqueness lock TTL
 // ARGV[3] -> score (process_at timestamp)
 // ARGV[4] -> task message
+// ARGV[5] -> enqueue ID
 //
 // Output:
 // Returns 1 if successfully scheduled
 // Returns 0 if task ID already exists
 // Returns -1 if task unique key already exists
 var scheduleUniqueCmd = redis.NewScript(`
+if redis.call("HGET", KEYS[2], "enqueue_id") == ARGV[5] then
+  return 1
+end
 local ok = redis.call("SET", KEYS[1], ARGV[1], "NX", "EX", ARGV[2])
 if not ok then
   return -1
@@ -822,6 +863,7 @@ if redis.call("EXISTS", KEYS[2]) == 1 then
 end
 redis.call("HSET", KEYS[2],
            "msg", ARGV[4],
+           "enqueue_id", ARGV[5],
            "state", "scheduled",
            "unique_key", KEYS[1])
 redis.call("ZADD", KEYS[3], ARGV[3], ARGV[1])
@@ -852,6 +894,7 @@ func (r *RDB) ScheduleUnique(ctx context.Context, msg *base.TaskMessage, process
 		int(ttl.Seconds()),
 		processAt.Unix(),
 		encoded,
+		newEnqueueID(),
 	}
 	n, err := r.runScriptWithErrorCode(ctx, op, scheduleUniqueCmd, keys, argv...)
 	if err != nil {
