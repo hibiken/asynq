@@ -321,29 +321,63 @@ func (r *RDB) EnqueueUnique(ctx context.Context, msg *base.TaskMessage, ttl time
 	return nil
 }
 
+// A slot belongs to one in-flight Dequeue. Reuse its Redis key across calls
+// so a busy processor doesn't leave a separate receipt for every task.
+type dequeueSlot struct {
+	id  string
+	seq uint64
+}
+
+var dequeueSlots = sync.Pool{New: func() any {
+	return &dequeueSlot{id: uuid.NewString()}
+}}
+
 // Input:
 // KEYS[1] -> asynq:{<qname>}:pending
 // KEYS[2] -> asynq:{<qname>}:paused
 // KEYS[3] -> asynq:{<qname>}:active
 // KEYS[4] -> asynq:{<qname>}:lease
+// KEYS[5] -> asynq:{<qname>}:dequeue:<slot>
 // --
 // ARGV[1] -> initial lease expiration Unix time
 // ARGV[2] -> task key prefix
+// ARGV[3] -> request sequence within the slot
+// ARGV[4] -> receipt lifetime in seconds
+// ARGV[5] -> slot ID
 //
 // Output:
 // Returns nil if no processable task is found in the given queue.
 // Returns an encoded TaskMessage.
 //
-// Note: dequeueCmd checks whether a queue is paused first, before
-// calling RPOPLPUSH to pop a task from the queue.
+// A receipt can return an already active task even after a pause.
+// Only new pops must check whether the queue is paused.
 var dequeueCmd = redis.NewScript(`
+-- go-redis may retry after a successful pop whose reply was lost.
+-- A replay must neither pop again nor extend the original lease.
+local receipt = redis.call("GET", KEYS[5])
+if receipt then
+	local sep = string.find(receipt, ":")
+	local seq = string.sub(receipt, 1, sep - 1)
+	if seq == ARGV[3] then
+		local id = string.sub(receipt, sep + 1)
+		local key = ARGV[2] .. id
+		-- A requeued task can be leased by another worker in the same second.
+		if redis.call("ZSCORE", KEYS[4], id) == ARGV[1] and redis.call("HGET", key, "dequeue_slot") == ARGV[5] then
+			return redis.call("HGET", key, "msg")
+		end
+		return nil
+	elseif tonumber(seq) > tonumber(ARGV[3]) then
+		return nil
+	end
+end
 if redis.call("EXISTS", KEYS[2]) == 0 then
 	local id = redis.call("RPOPLPUSH", KEYS[1], KEYS[3])
 	if id then
 		local key = ARGV[2] .. id
-		redis.call("HSET", key, "state", "active")
+		redis.call("HSET", key, "state", "active", "dequeue_slot", ARGV[5])
 		redis.call("HDEL", key, "pending_since")
 		redis.call("ZADD", KEYS[4], ARGV[1], id)
+		redis.call("SET", KEYS[5], ARGV[3] .. ":" .. id, "EX", ARGV[4])
 		return redis.call("HGET", key, "msg")
 	end
 end
@@ -355,19 +389,29 @@ return nil`)
 // If all queues are empty, ErrNoProcessableTask error is returned.
 func (r *RDB) Dequeue(qnames ...string) (msg *base.TaskMessage, leaseExpirationTime time.Time, err error) {
 	var op errors.Op = "rdb.Dequeue"
+	slot := dequeueSlots.Get().(*dequeueSlot)
+	defer dequeueSlots.Put(slot)
+	slot.seq++
 	for _, qname := range qnames {
 		keys := []string{
 			base.PendingKey(qname),
 			base.PausedKey(qname),
 			base.ActiveKey(qname),
 			base.LeaseKey(qname),
+			base.QueueKeyPrefix(qname) + "dequeue:" + slot.id,
 		}
 		leaseExpirationTime = r.clock.Now().Add(LeaseDuration)
 		argv := []interface{}{
 			leaseExpirationTime.Unix(),
 			base.TaskKeyPrefix(qname),
+			slot.seq,
+			int(LeaseDuration / time.Second),
+			slot.id,
 		}
-		res, err := dequeueCmd.Run(context.Background(), r.client, keys, argv...).Result()
+		// Bound retry scheduling to the lifetime of the receipt.
+		ctx, cancel := context.WithTimeout(context.Background(), LeaseDuration)
+		res, err := dequeueCmd.Run(ctx, r.client, keys, argv...).Result()
+		cancel()
 		if err == redis.Nil {
 			continue
 		} else if err != nil {
@@ -502,6 +546,7 @@ if redis.call("ZADD", KEYS[3], ARGV[3], ARGV[1]) ~= 1 then
   return redis.error_reply("INTERNAL")
 end
 redis.call("HSET", KEYS[4], "msg", ARGV[4], "state", "completed")
+redis.call("HDEL", KEYS[4], "dequeue_slot")
 local n = redis.call("INCR", KEYS[5])
 if tonumber(n) == 1 then
 	redis.call("EXPIREAT", KEYS[5], ARGV[2])
@@ -539,6 +584,7 @@ if redis.call("ZADD", KEYS[3], ARGV[3], ARGV[1]) ~= 1 then
   return redis.error_reply("INTERNAL")
 end
 redis.call("HSET", KEYS[4], "msg", ARGV[4], "state", "completed")
+redis.call("HDEL", KEYS[4], "dequeue_slot")
 local n = redis.call("INCR", KEYS[5])
 if tonumber(n) == 1 then
 	redis.call("EXPIREAT", KEYS[5], ARGV[2])
@@ -604,6 +650,7 @@ if redis.call("ZREM", KEYS[2], ARGV[1]) == 0 then
 end
 redis.call("RPUSH", KEYS[3], ARGV[1])
 redis.call("HSET", KEYS[4], "state", "pending")
+redis.call("HDEL", KEYS[4], "dequeue_slot")
 return redis.status_reply("OK")`)
 
 // Requeue moves the task from active queue to the specified queue.
@@ -890,6 +937,7 @@ if redis.call("ZREM", KEYS[3], ARGV[1]) == 0 then
 end
 redis.call("ZADD", KEYS[4], ARGV[3], ARGV[1])
 redis.call("HSET", KEYS[1], "msg", ARGV[2], "state", "retry")
+redis.call("HDEL", KEYS[1], "dequeue_slot")
 if tonumber(ARGV[5]) == 1 then
 	local n = redis.call("INCR", KEYS[5])
 	if tonumber(n) == 1 then
@@ -995,6 +1043,7 @@ if #extra > 0 then
 end
 
 redis.call("HSET", KEYS[1], "msg", ARGV[2], "state", "archived")
+redis.call("HDEL", KEYS[1], "dequeue_slot")
 local n = redis.call("INCR", KEYS[5])
 if tonumber(n) == 1 then
 	redis.call("EXPIREAT", KEYS[5], ARGV[6])
