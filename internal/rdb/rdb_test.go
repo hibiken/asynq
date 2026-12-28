@@ -9,9 +9,12 @@ import (
 	"encoding/json"
 	"flag"
 	"math"
+	"net"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -641,6 +644,170 @@ func TestDequeue(t *testing.T) {
 				t.Errorf("mismatch found in %q: (-want,+got):\n%s", base.LeaseKey(queue), diff)
 			}
 		}
+	}
+}
+
+// lostReplyConn discards one successful read after Redis has processed the
+// command. The client sees a read timeout and retries on a new connection.
+type lostReplyConn struct {
+	net.Conn
+	drop *atomic.Bool
+}
+
+func (c *lostReplyConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 && c.drop.CompareAndSwap(true, false) {
+		return 0, os.ErrDeadlineExceeded
+	}
+	return n, err
+}
+
+func TestDequeueLostReply(t *testing.T) {
+	if useRedisCluster {
+		t.Skip("injects a read timeout on a single Redis connection")
+	}
+	r := setup(t)
+	defer r.Close()
+	ctx := context.Background()
+	first := h.NewTaskMessage("first", nil)
+	first.Retry = 0
+	second := h.NewTaskMessage("second", nil)
+	for _, msg := range []*base.TaskMessage{first, second} {
+		if err := r.Enqueue(ctx, msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var drop atomic.Bool
+	client := redis.NewClient(&redis.Options{
+		Addr: redisAddr,
+		DB:   redisDB,
+		Dialer: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return &lostReplyConn{conn, &drop}, nil
+		},
+	})
+	defer client.Close()
+	// Warm both the connection and the script cache before losing the reply.
+	if err := dequeueCmd.Load(ctx, client).Err(); err != nil {
+		t.Fatal(err)
+	}
+	drop.Store(true)
+	got, expires, err := NewRDB(client).Dequeue(first.Queue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if drop.Load() {
+		t.Fatal("did not drop the dequeue reply")
+	}
+	if got.ID != first.ID {
+		t.Errorf("retry returned %q, want %q", got.Type, first.Type)
+	}
+	if diff := cmp.Diff([]*base.TaskMessage{second}, h.GetPendingMessages(t, r.client, first.Queue)); diff != "" {
+		t.Errorf("pending (-want +got): %s", diff)
+	}
+	if diff := cmp.Diff([]*base.TaskMessage{first}, h.GetActiveMessages(t, r.client, first.Queue)); diff != "" {
+		t.Errorf("active (-want +got): %s", diff)
+	}
+	want := []base.Z{{Message: first, Score: expires.Unix()}}
+	if diff := cmp.Diff(want, h.GetLeaseEntries(t, r.client, first.Queue)); diff != "" {
+		t.Errorf("leases (-want +got): %s", diff)
+	}
+}
+
+func TestDequeueReceipt(t *testing.T) {
+	r := setup(t)
+	defer r.Close()
+	ctx := context.Background()
+	first := h.NewTaskMessage("first", nil)
+	first.ID = "custom:id"
+	second := h.NewTaskMessage("second", nil)
+	third := h.NewTaskMessage("third", nil)
+	q := first.Queue
+	receipt := base.QueueKeyPrefix(q) + "dequeue:test"
+	keys := []string{base.PendingKey(q), base.PausedKey(q), base.ActiveKey(q), base.LeaseKey(q), receipt}
+	expires := time.Now().Add(LeaseDuration).Unix()
+	check := func(seq int, want *base.TaskMessage) {
+		t.Helper()
+		data, err := dequeueCmd.Run(ctx, r.client, keys, expires, base.TaskKeyPrefix(q), seq, int(LeaseDuration/time.Second), "test").Text()
+		if want == nil {
+			if err != redis.Nil {
+				t.Fatalf("request %d: got %q, %v; want no task", seq, data, err)
+			}
+			return
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := base.DecodeMessage([]byte(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.ID != want.ID {
+			t.Fatalf("request %d: got %q, want %q", seq, got.Type, want.Type)
+		}
+	}
+	check(1, nil)
+	if n, err := r.client.Exists(ctx, receipt).Result(); err != nil || n != 0 {
+		t.Fatalf("empty poll created a receipt: %d, %v", n, err)
+	}
+	for _, msg := range []*base.TaskMessage{first, second, third} {
+		if err := r.Enqueue(ctx, msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(2, first)
+	if ttl, err := r.client.TTL(ctx, receipt).Result(); err != nil || ttl <= 0 || ttl > LeaseDuration {
+		t.Fatalf("unexpected receipt TTL: %v, %v", ttl, err)
+	}
+	check(2, first)
+	if err := r.Done(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	check(2, nil) // lease gone
+	check(3, second)
+	check(2, nil) // an older request cannot claim another task
+	check(3, second)
+	check(4, third)
+}
+
+func TestDequeueReplayAfterRequeue(t *testing.T) {
+	r := setup(t)
+	defer r.Close()
+	ctx := context.Background()
+	msg := h.NewTaskMessage("work", nil)
+	if err := r.Enqueue(ctx, msg); err != nil {
+		t.Fatal(err)
+	}
+	// Two slots claim the same task in the same Unix second. Only the
+	// second slot still owns the task when the first request is retried.
+	q := msg.Queue
+	expires := time.Now().Add(LeaseDuration).Unix()
+	claim := func(slot string) error {
+		keys := []string{base.PendingKey(q), base.PausedKey(q), base.ActiveKey(q),
+			base.LeaseKey(q), base.QueueKeyPrefix(q) + "dequeue:" + slot}
+		return dequeueCmd.Run(ctx, r.client, keys, expires, base.TaskKeyPrefix(q), 1, int(LeaseDuration/time.Second), slot).Err()
+	}
+	if err := claim("a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Requeue(ctx, msg); err != nil {
+		t.Fatal(err)
+	}
+	if exists, err := r.client.HExists(ctx, base.TaskKey(q, msg.ID), "dequeue_slot").Result(); err != nil || exists {
+		t.Fatalf("requeued task retained dequeue slot: exists=%v, err=%v", exists, err)
+	}
+	if err := claim("b"); err != nil {
+		t.Fatal(err)
+	}
+	if err := claim("a"); err != redis.Nil {
+		t.Fatalf("replay from previous owner returned %v, want redis.Nil", err)
+	}
+	if err := claim("b"); err != nil {
+		t.Fatalf("current owner could not replay its claim: %v", err)
 	}
 }
 
