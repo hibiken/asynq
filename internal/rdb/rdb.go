@@ -983,7 +983,7 @@ if #old > 0 then
 	for _, id in ipairs(old) do
 		redis.call("DEL", KEYS[9] .. id)
 	end
-	redis.call("ZREM", KEYS[4], unpack(old))
+	redis.call("ZREMRANGEBYSCORE", KEYS[4], "-inf", ARGV[4])
 end
 
 local extra = redis.call("ZRANGE", KEYS[4], 0, -ARGV[5])
@@ -991,7 +991,7 @@ if #extra > 0 then
 	for _, id in ipairs(extra) do
 		redis.call("DEL", KEYS[9] .. id)
 	end
-	redis.call("ZREM", KEYS[4], unpack(extra))
+	redis.call("ZREMRANGEBYRANK", KEYS[4], 0, -ARGV[5])
 end
 
 redis.call("HSET", KEYS[1], "msg", ARGV[2], "state", "archived")
