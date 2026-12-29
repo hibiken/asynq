@@ -2418,6 +2418,20 @@ func TestArchiveTrim(t *testing.T) {
 	// oldest task should be dropped from the set
 	wantMaxArchiveSet = append(wantMaxArchiveSet, maxArchiveSet[:len(maxArchiveSet)-1]...)
 
+	// Both sets below trim more IDs in one call than Lua's unpack can return (about 8000).
+	newArchiveSet := func(size int, newest time.Time) []base.Z {
+		set := make([]base.Z, size)
+		for i := range set {
+			set[i] = base.Z{
+				Message: &base.TaskMessage{ID: uuid.NewString(), Type: "generate_csv", Queue: "default"},
+				Score:   newest.Add(-time.Second * time.Duration(i)).Unix(),
+			}
+		}
+		return set
+	}
+	expiredArchiveSet := newArchiveSet(maxArchiveSize-1, now.AddDate(0, 0, -(archivedExpirationInDays+1)))
+	oversizedArchiveSet := append(newArchiveSet(maxArchiveSize-1, now.Add(-24*time.Hour)), maxArchiveSet...)
+
 	tests := []struct {
 		toArchive    map[string][]*base.TaskMessage
 		lease        map[string][]base.Z
@@ -2476,6 +2490,40 @@ func TestArchiveTrim(t *testing.T) {
 			},
 			archived: map[string][]base.Z{
 				"default": maxArchiveSet,
+			},
+			wantArchived: map[string][]base.Z{
+				"default": wantMaxArchiveSet,
+			},
+		},
+		{ // 1 to be archived, thousands already archived but past expiry, only the newly archived task should be left
+			toArchive: map[string][]*base.TaskMessage{
+				"default": {t1},
+			},
+			lease: map[string][]base.Z{
+				"default": {
+					{Message: t1, Score: now.Add(10 * time.Second).Unix()},
+				},
+			},
+			archived: map[string][]base.Z{
+				"default": expiredArchiveSet,
+			},
+			wantArchived: map[string][]base.Z{
+				"default": {
+					{Message: h.TaskMessageWithError(*t1, errMsg, now), Score: now.Unix()},
+				},
+			},
+		},
+		{ // 1 to be archived, thousands over maxArchiveSize in archive set, archive set should be trimmed back to maxArchiveSize
+			toArchive: map[string][]*base.TaskMessage{
+				"default": {t1},
+			},
+			lease: map[string][]base.Z{
+				"default": {
+					{Message: t1, Score: now.Add(10 * time.Second).Unix()},
+				},
+			},
+			archived: map[string][]base.Z{
+				"default": oversizedArchiveSet,
 			},
 			wantArchived: map[string][]base.Z{
 				"default": wantMaxArchiveSet,
