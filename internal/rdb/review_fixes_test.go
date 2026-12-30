@@ -384,6 +384,112 @@ func TestProducerScriptsPublishStateEvents(t *testing.T) {
 	}
 }
 
+// Regression: Dequeue must publish a state-changed event with state=active,
+// and must not publish anything when no task is popped.
+func TestDequeuePublishesActiveStateEvent(t *testing.T) {
+	r := setup(t)
+	defer r.Close()
+	ctx := context.Background()
+
+	sub := r.client.Subscribe(ctx, stateChangedChannel)
+	defer sub.Close()
+	if _, err := sub.Receive(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ch := sub.Channel()
+
+	// 其他套件可能同時對同一個 redis 發佈事件，只關注本測試產生的任務 ID。
+	ids := map[string]bool{}
+	recv := func(wait time.Duration) (map[string]any, bool) {
+		deadline := time.After(wait)
+		for {
+			select {
+			case m := <-ch:
+				var ev map[string]any
+				if err := json.Unmarshal([]byte(m.Payload), &ev); err != nil {
+					t.Fatal(err)
+				}
+				if id, _ := ev["id"].(string); ids[id] {
+					return ev, true
+				}
+			case <-deadline:
+				return nil, false
+			}
+		}
+	}
+	next := func() map[string]any {
+		t.Helper()
+		ev, ok := recv(2 * time.Second)
+		if !ok {
+			t.Fatal("timed out waiting for a state event")
+		}
+		return ev
+	}
+	noMore := func() {
+		t.Helper()
+		if ev, ok := recv(200 * time.Millisecond); ok {
+			t.Fatalf("unexpected extra event: %v", ev)
+		}
+	}
+	checkActive := func(ev map[string]any, m *base.TaskMessage) {
+		t.Helper()
+		if ev["id"] != m.ID || ev["queue"] != m.Queue || int(ev["state"].(float64)) != int(base.TaskStateActive) {
+			t.Errorf("Dequeue event = %v, want id=%s queue=%s state=active", ev, m.ID, m.Queue)
+		}
+	}
+
+	m := h.NewTaskMessage("active-event", nil)
+	ids[m.ID] = true
+	if err := r.Enqueue(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	if ev := next(); int(ev["state"].(float64)) != int(base.TaskStatePending) {
+		t.Fatalf("Enqueue event = %v, want pending", ev)
+	}
+	got, _, err := r.Dequeue("default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ID != m.ID {
+		t.Fatalf("Dequeue got id=%s, want %s", got.ID, m.ID)
+	}
+	checkActive(next(), m)
+	noMore()
+
+	// Empty queue and paused queue must not emit state events.
+	if _, _, err := r.Dequeue("default"); err == nil {
+		t.Fatal("expected error when no task is available")
+	}
+	noMore()
+
+	paused := h.NewTaskMessage("active-event-paused", nil)
+	ids[paused.ID] = true
+	if err := r.Enqueue(ctx, paused); err != nil {
+		t.Fatal(err)
+	}
+	next() // pending from Enqueue
+	if err := r.client.Set(ctx, base.PausedKey("default"), 1, 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.Dequeue("default"); err == nil {
+		t.Fatal("expected error for paused queue")
+	}
+	noMore()
+
+	if err := r.client.Del(ctx, base.PausedKey("default")).Err(); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err = r.Dequeue("default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ID != paused.ID {
+		t.Fatalf("Dequeue got id=%s, want %s", got.ID, paused.ID)
+	}
+	checkActive(next(), paused)
+	noMore()
+}
+
 // Regression: finishing a task removes only that task from a long active list
 // and leaves the order of the others untouched.
 func TestDoneRemovesOnlyTargetFromActiveList(t *testing.T) {
